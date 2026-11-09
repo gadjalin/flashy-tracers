@@ -140,7 +140,6 @@ def integrate_tracer(
         atol=exports['atol'],
         max_step=exports['max_step'],
         method='RK45',
-        dense_output=True,
         first_step=exports['init_step'],
         events=out_of_bounds
     )
@@ -149,7 +148,10 @@ def integrate_tracer(
     if solution.t_events[0].size > 0:
         raise RuntimeError(f'Tracer at {start_pos[0]}, {start_pos[1]}, {start_pos[2]} went out of bound')
 
-    end_pos = solution.sol(t1)
+    if not solution.success:
+        raise RuntimeError(f'Tracer integration failed @ {start_pos[0]}, {start_pos[1]}, {start_pos[2]}: {solution.message}')
+
+    end_pos = solution.y[:, -1]
     return end_pos, save_state(end_pos, end_snap, exports['output_vars'], exports['eos_desc'])
 
 
@@ -193,7 +195,7 @@ def save_state(
             state[var] = 0.0
 
     # Remaining variables can be batched together
-    rem = snap.get_quantity(snap_vars, *pos)
+    rem = np.atleast_1d(snap.get_quantity(snap_vars, *pos)) if snap_vars else []
     for i,var in enumerate(snap_vars):
         if var == 'temperature':
             state[var] = rem[i]/1e9 # K to GK

@@ -38,11 +38,13 @@ _UNITS = {
 
 
 class StateBuffer(object):
-    _states: List[np.ndarray]
+    _states: List[List[np.ndarray]]
     _vars: List[str]
     _dtype: List[Tuple[str, Type]]
     _len: int
     _output_dir: str
+    _itemsize: int
+    _nbytes: int
 
     def __init__(self, length: int, state_vars: List[str], output_dir: str):
         self._vars = state_vars
@@ -66,20 +68,25 @@ class StateBuffer(object):
                     pbar.update()
 
         self._dtype = [(var, float) for var in state_vars]
-        self._states = [np.empty(0, dtype=self._dtype) for _ in range(self._len)]
+        self._itemsize = np.dtype(self._dtype).itemsize
+        self._states = [[] for _ in range(self._len)]
+        self._nbytes = 0
 
     def append(self, index: int, new_state: np.ndarray) -> None:
-        self._states[index] = np.append(self._states[index], new_state)
+        self._states[index].append(new_state)
+        self._nbytes += self._itemsize
 
     def sizeof(self) -> int:
-        return np.sum([entry.nbytes for entry in self._states])
+        # Size of the stored states
+        return self._nbytes
 
     def flush(self) -> None:
         n_digits = int(np.log10(max(self._len - 1, 1))) + 1
         tracer_files = [os.path.join(self._output_dir, 'tracer' + f'{i}'.zfill(n_digits) + '.dat') for i in range(len(self._states))]
 
-        def append_tracer_file(file: str, data: np.ndarray) -> None:
-            if len(data) > 0:
+        def append_tracer_file(file: str, states: List[np.ndarray]) -> None:
+            if len(states) > 0:
+                data = np.array(states, dtype=self._dtype)
                 with open(file, 'a') as f:
                     np.savetxt(f, data, fmt=' % .15e')
 
@@ -89,8 +96,8 @@ class StateBuffer(object):
                 for _ in as_completed(futures):
                     pbar.update()
 
-        for i in range(len(self._states)):
-            self._states[i] = np.empty(0, dtype=self._dtype)
+        self._states = [[] for _ in range(self._len)]
+        self._nbytes = 0
 
     def delete_failed_output(self, index: List[int]) -> None:
         n_digits = int(np.log10(max(self._len - 1, 1))) + 1

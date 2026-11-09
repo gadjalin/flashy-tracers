@@ -98,9 +98,9 @@ def parse_command_line() -> None:
                         help='Path to the EoS file')
     parser.add_argument('--output-dir', type=str, default=cfg.OUTPUT_DIR, required=False,
                         help='Output directory for the tracer calculations')
-    parser.add_argument('--integrate-backwards', action='store_true', required=False,
+    parser.add_argument('--integrate-backwards', action=argparse.BooleanOptionalAction, default=cfg.INTEGRATE_BACKWARDS, required=False,
                         help='Use backward integration instead of forward')
-    parser.add_argument('--track-nu', action='store_true', required=False,
+    parser.add_argument('--track-nu', action=argparse.BooleanOptionalAction, default=cfg.TRACK_NU, required=False,
                         help='Track neutrino quantities in tracer history')
     parser.add_argument('--max-dens', type=float, default=cfg.MAX_DENS, required=False,
                         help='Maximum density where tracers can be placed')
@@ -108,7 +108,7 @@ def parse_command_line() -> None:
                         help='Maximum temperature at which to stop tracer integration if backward integration is used.')
     parser.add_argument('--max-rad', type=float, default=cfg.MAX_RAD, required=False,
                         help='Maximum radius up to which tracers can be placed. Does not apply to unbound placement method.')
-    parser.add_argument('--calculate-seeds', action='store_true', required=False,
+    parser.add_argument('--calculate-seeds', action=argparse.BooleanOptionalAction, default=cfg.CALCULATE_SEEDS, required=False,
                         help='Calculate tracer seeds from progenitor composition')
     parser.add_argument('--overwrite', action='store_true', required=False,
                         help='Overwrite existing output directory contents without prompting')
@@ -127,12 +127,12 @@ def parse_command_line() -> None:
     cfg.OUTPUT_DIR = args.output_dir
 
     cfg.NUM_TRACERS = args.num_tracers
-    cfg.INTEGRATE_BACKWARDS = True if args.integrate_backwards else cfg.INTEGRATE_BACKWARDS
-    cfg.TRACK_NU = True if args.track_nu else cfg.TRACK_NU
+    cfg.INTEGRATE_BACKWARDS = args.integrate_backwards
+    cfg.TRACK_NU = args.track_nu
     cfg.MAX_DENS = args.max_dens
     cfg.MAX_TEMP = args.max_temp if cfg.INTEGRATE_BACKWARDS else None
     cfg.MAX_RAD  = args.max_rad
-    cfg.CALCULATE_SEEDS = True if args.calculate_seeds else cfg.CALCULATE_SEEDS
+    cfg.CALCULATE_SEEDS = args.calculate_seeds
 
     cfg.LOG_FILE = args.log_file
 
@@ -192,7 +192,7 @@ def init() -> None:
     print('\tPlacing tracers')
     place_tracers()
 
-    log.write(f'\tNumber of tracers: {cfg.NUM_TRACERS}')
+    log.write(f'\tNumber of tracers: {len(TRACERS)}')
     log.write(f'\tNumber of snapshots: {len(SNAPSHOT_FILES)}')
     log.write(f'\tTime range: {MIN_TIME:.4f}-{MAX_TIME:.4f}')
     log.write(f'\tWriting output to: {cfg.OUTPUT_DIR}')
@@ -222,13 +222,13 @@ def place_tracers() -> None:
         case 'user':
             TRACERS = plc.sample_user(cfg.NUM_TRACERS, place_snap, NUC_EOS, cfg.MAX_DENS, cfg.MAX_TEMP, cfg.MAX_RAD)
         case _:
-            raise RuntimeError('Invalid tracer placement method: {cfg.PLACEMENT_METHOD}')
+            raise RuntimeError(f'Invalid tracer placement method: {cfg.PLACEMENT_METHOD}')
 
     plc.save_tracers(os.path.join(cfg.OUTPUT_DIR, 'tracers.dat'), TRACERS)
 
 
 def integrate() -> None:
-    log.write(f'Beginning integration of {cfg.NUM_TRACERS} tracers on {N_WORKERS} threads')
+    log.write(f'Beginning integration of {len(TRACERS)} tracers on {N_WORKERS} threads')
 
     print('Creating tracer buffer')
     state_buffer = StateBuffer(len(TRACERS), cfg.OUTPUT_VARS, TRACER_DIR)
@@ -365,7 +365,7 @@ def calculate_seeds(tracer_pos) -> None:
     model = cfg.MODEL_CLS(cfg.PATH_TO_PROGENITOR)
 
     header = 'A   Z   X'
-    n_digits = int(np.log10(len(tracer_pos) - 1)) + 1
+    n_digits = int(np.log10(max(len(TRACERS) - 1, 1))) + 1
     with tqdm(total=len(tracer_pos), bar_format=TQDM_FORMAT, file=sys.stdout) as pbar:
         for i in range(len(TRACERS)):
             tracer_file = os.path.join(TRACER_DIR, 'tracer' + f'{i}'.zfill(n_digits) + '.dat')

@@ -809,6 +809,11 @@ class FLASHSnapshot(Snapshot):
 
         self._proxy = FLASHSnapshotProxy(self._desc)
 
+        # Free memory that now lives in the proxy in shared memory
+        del self._unk, self._bbox, self._vol
+        del self._x, self._y, self._z, self._dx, self._dy, self._dz
+        del self._neighbours
+
     def _to_shared(self, arr: np.ndarray) -> ShmMeta:
         shm, meta = make_shared(arr)
         self._shm_handles.append(shm)
