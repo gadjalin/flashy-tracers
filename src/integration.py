@@ -1,11 +1,10 @@
 from typing import Dict, List, Tuple, Type, Any, Optional
+from contextlib import ExitStack
 import sys
 import queue
 import threading
-import time
 
 import numpy as np
-from scipy.integrate import solve_ivp
 from tqdm import tqdm
 
 from .snap.snapshot import SnapshotProxy, Snapshot
@@ -13,6 +12,13 @@ from .eos import EosProxy
 
 
 TQDM_FORMAT = '{desc:<5.5}{percentage:3.0f}%|{bar:20}{r_bar}'
+
+_VELOCITY_FIELDS = ('velocity-x', 'velocity-y', 'velocity-z')
+
+# Tracer integration status
+_OK = 0
+_LEFT_GRID = 1        # an evaluation point fell outside the grid (no block found)
+_STEP_TOO_SMALL = 2   # the step size fell below the floating point resolution
 
 
 def loader_thread(
@@ -33,187 +39,298 @@ def loader_thread(
     queue.put(None) # Sentinel
 
 
-def worker_process(
-    identifier: int,
-    start_pos: np.ndarray,
+def _open_proxies(
+    descs: List[Dict[str, Any]],
+    exports: Dict[str, Any],
+    stack: ExitStack
+) -> Tuple[List[SnapshotProxy], Optional[EosProxy]]:
+    proxies = []
+    for desc in descs:
+        proxy = exports['ProxyCls'](desc)
+        stack.callback(proxy.close)
+        proxies.append(proxy)
+
+    eos = None
+    if 'ejected' in exports['output_vars']:
+        eos = EosProxy(exports['eos_desc'])
+        stack.callback(eos.close)
+
+    return proxies, eos
+
+
+def batch_worker(
+    batch: List[Tuple[int, np.ndarray]],
     start_desc: Dict[str, Any],
     end_desc: Dict[str, Any],
     exports: Dict[str, Any]
-) -> Tuple[int, np.ndarray, np.ndarray]:
-    start_proxy = exports['ProxyCls'](start_desc)
-    end_proxy = exports['ProxyCls'](end_desc)
+) -> List[Tuple[int, Optional[np.ndarray], Optional[np.void]]]:
+    identifiers = [identifier for identifier, _ in batch]
+    X0 = np.array([pos for _, pos in batch], dtype=float).T
 
-    end_pos = None
-    state = None
+    # This closes the proxies even in case of an exception
+    with ExitStack() as stack:
+        (start_proxy, end_proxy), eos = _open_proxies([start_desc, end_desc], exports, stack)
 
-    try:
-        end_pos, state = integrate_tracer(start_proxy, end_proxy, start_pos, exports)
-    except Exception as e:
-        print('An error occured: ', e)
-        end_pos = None
-        state = None
-        sys.stdout.flush()
-    finally:
-        start_proxy.close()
-        end_proxy.close()
+        X, status = integrate_batch(start_proxy, end_proxy, X0, exports)
+        integrated = status == _OK
+        states, valid = save_states(X[:, integrated], end_proxy, exports['output_vars'], eos)
 
-    # If reached MAX_TEMP do not integrate this tracer further
-    if exports['max_temp'] is not None and state is not None:
-        if state['temperature']*1e9 > exports['max_temp']:
-            print(f'Tracer {identifier} reached maximum temperature')
+        # Temperature for the MAX_TEMP stop
+        if exports['max_temp'] is not None:
+            temperature = end_proxy.get_quantities(('temperature',), X[:, integrated])[0][0]
+
+    results = []
+    j = 0
+    for k, identifier in enumerate(identifiers):
+        if status[k] != _OK:
+            reason = 'tracer left the grid' if status[k] == _LEFT_GRID else 'step size too small'
+            print(f'Tracer {identifier}: {reason} @ ({X[0, k]:.5e}, {X[1, k]:.5e}, {X[2, k]:.5e})')
+            results.append((identifier, None, None))
+            continue
+
+        state, state_valid = states[j], valid[j]
+        reached_max_temp = exports['max_temp'] is not None and temperature[j] > exports['max_temp']
+        j += 1
+        if not state_valid:
+            print(f'Tracer {identifier}: interpolation failed @ ({X[0, k]:.5e}, {X[1, k]:.5e}, {X[2, k]:.5e})')
+            results.append((identifier, None, None))
+            continue
+
+        end_pos = X[:, k].copy()
+        # If reached MAX_TEMP stop integration for this tracer
+        if reached_max_temp:
+            print(f'Tracer {identifier}: reached maximum temperature')
             end_pos = None
 
-    return (identifier, end_pos, state)
+        results.append((identifier, end_pos, state))
+
+    sys.stdout.flush()
+    return results
 
 
-def initial_state_process(
-    identifier: int,
-    pos: np.ndarray,
+def batch_initial_state(
+    batch: List[Tuple[int, np.ndarray]],
     desc: Dict[str, Any],
     exports: Dict[str, Any]
-) -> Tuple[int, np.ndarray]:
-    proxy = exports['ProxyCls'](desc)
+) -> List[Tuple[int, Optional[np.void]]]:
+    identifiers = [identifier for identifier, _ in batch]
+    X = np.array([pos for _, pos in batch], dtype=float).T
 
-    state = None
-    try:
-        state = save_state(pos, proxy, exports['output_vars'], exports['eos_desc'])
-    except Exception as e:
-        print(f'An error occured for tracer {identifier}: ', e)
-        state = None
-        sys.stdout.flush()
-    finally:
-        proxy.close()
+    with ExitStack() as stack:
+        (proxy,), eos = _open_proxies([desc], exports, stack)
+        states, valid = save_states(X, proxy, exports['output_vars'], eos)
 
-    return (identifier, state)
+    results = []
+    for k, identifier in enumerate(identifiers):
+        if not valid[k]:
+            print(f'Tracer {identifier}: interpolation failed @ ({X[0, k]:.5e}, {X[1, k]:.5e}, {X[2, k]:.5e})')
+            results.append((identifier, None))
+        else:
+            results.append((identifier, states[k]))
+
+    sys.stdout.flush()
+    return results
 
 
-def integrate_tracer(
+class _BatchVelocity:
+    # Velocity at (t, X) for a batch of tracers or NaN if a point is outside the grid
+    def __init__(self, start_snap: SnapshotProxy, end_snap: SnapshotProxy, n: int):
+        self._start_snap = start_snap
+        self._end_snap = end_snap
+        self._t0 = start_snap.current_time
+        self._t1 = end_snap.current_time
+        self._dim = start_snap.dimensionality
+        # Block of each tracer at its previous lookup
+        self._start_hint = np.full(n, -1, dtype=np.int64)
+        self._end_hint = np.full(n, -1, dtype=np.int64)
+
+    def __call__(self, t: np.ndarray, X: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        v0, blocks = self._start_snap.get_quantities(_VELOCITY_FIELDS, X, self._start_hint[idx])
+        if blocks is not None:
+            self._start_hint[idx] = blocks
+        v1, blocks = self._end_snap.get_quantities(_VELOCITY_FIELDS, X, self._end_hint[idx])
+        if blocks is not None:
+            self._end_hint[idx] = blocks
+
+        # Linearly interpolate velocity
+        v = v0 + (v1 - v0) * (t - self._t0)/(self._t1 - self._t0)
+
+        # Exclude velz rotation in 1D and 2D
+        v[self._dim:] = 0.0
+        return v
+
+
+# RK coefficients and step size control (from scipy)
+_RK45_C = np.array([0, 1/5, 3/10, 4/5, 8/9, 1])
+_RK45_A = np.array([
+    [0, 0, 0, 0, 0],
+    [1/5, 0, 0, 0, 0],
+    [3/40, 9/40, 0, 0, 0],
+    [44/45, -56/15, 32/9, 0, 0],
+    [19372/6561, -25360/2187, 64448/6561, -212/729, 0],
+    [9017/3168, -355/33, 46732/5247, 49/176, -5103/18656]
+])
+_RK45_B = np.array([35/384, 0, 500/1113, 125/192, -2187/6784, 11/84])
+_RK45_E = np.array([-71/57600, 0, 71/16695, -71/1920, 17253/339200, -22/525, 1/40])
+_RK45_SAFETY = 0.9
+_RK45_MIN_FACTOR = 0.2
+_RK45_MAX_FACTOR = 10.
+_RK45_ERROR_EXPONENT = -1/5
+
+
+def integrate_batch(
     start_snap: SnapshotProxy,
     end_snap: SnapshotProxy,
-    start_pos: np.ndarray,
+    X0: np.ndarray,
     exports: Dict[str, Any]
 ) -> Tuple[np.ndarray, np.ndarray]:
-    start_time = time.process_time()
-    timeout = exports.get('timeout', 20.0)
+    rtol, atol = exports['rtol'], exports['atol']
+    max_step = exports['max_step']
 
     t0 = start_snap.current_time
     t1 = end_snap.current_time
-    dim = start_snap.dimensionality
+    direction = np.sign(t1 - t0)
 
-    def velocity(t: float, pos: List[float]) -> List[float]:
-        if timeout is not None and (time.process_time() - start_time) > timeout:
-            raise RuntimeError('Tracer integration timeout')
+    N = X0.shape[1]
+    velocity = _BatchVelocity(start_snap, end_snap, N)
 
-        v0 = start_snap.get_quantity(('velocity-x', 'velocity-y', 'velocity-z'), *pos)
-        v1 = end_snap.get_quantity(('velocity-x', 'velocity-y', 'velocity-z'), *pos)
-        # Linearly interpolate velocity
-        v = v0 + (v1 - v0) * (t - t0)/(t1 - t0)
-        # Exclude velz rotation in 1D and 2D
-        v[dim:] = 0.0
-        return v
+    X = np.array(X0, dtype=float)
+    t = np.full(N, float(t0))
+    h_abs = np.full(N, float(exports['init_step']))
+    status = np.full(N, _OK)
+    rejected = np.zeros(N, dtype=bool) # previous attempt of the current step was rejected
 
-    def out_of_bounds(t: float, pos: List[float]) -> float:
-        if end_snap.dimensionality == 1:
-            return min(
-                pos[0] - end_snap.xmin, end_snap.xmax - pos[0],
+    f = velocity(t, X, np.arange(N))
+    status[~np.isfinite(f).all(axis=0)] = _LEFT_GRID
+    active = (status == _OK) & (t != t1)
+
+    while active.any():
+        a = np.nonzero(active)[0]
+        ta, Xa, fa = t[a], X[:, a], f[:, a]
+
+        # Reject tracer if step size too small
+        min_step = 10*np.abs(np.nextafter(ta, direction*np.inf) - ta)
+        new_step = ~rejected[a]
+        h = h_abs[a]
+        h = np.where(new_step & (h > max_step), max_step, h)
+        h = np.where(new_step & (h < min_step), min_step, h)
+        too_small = ~new_step & (h < min_step)
+
+        # Do not step past the end snapshot
+        t_new = ta + direction*h
+        t_new = np.where(direction*(t_new - t1) > 0, t1, t_new)
+        step = t_new - ta
+        h = np.abs(step)
+
+        # Runge-Kutta stages
+        K = np.empty((7, 3, a.size))
+        K[0] = fa
+        for s in range(1, 6):
+            dX = np.tensordot(_RK45_A[s, :s], K[:s], axes=(0, 0))*step
+            K[s] = velocity(ta + _RK45_C[s]*step, Xa + dX, a)
+        X_new = Xa + step*np.tensordot(_RK45_B, K[:6], axes=(0, 0))
+        f_new = velocity(t_new, X_new, a)
+        K[6] = f_new
+        left = ~np.isfinite(K).all(axis=(0, 1))
+
+        # Error estimate
+        scale = atol + np.maximum(np.abs(Xa), np.abs(X_new))*rtol
+        error = np.tensordot(_RK45_E, K, axes=(0, 0))*step/scale
+        with np.errstate(invalid='ignore'):
+            error_norm = np.sqrt(np.sum(error**2, axis=0)/3)
+
+        accepted = (error_norm < 1) & ~left & ~too_small
+        with np.errstate(divide='ignore', invalid='ignore'):
+            factor = np.where(
+                error_norm == 0,
+                _RK45_MAX_FACTOR,
+                np.minimum(_RK45_MAX_FACTOR, _RK45_SAFETY*error_norm**_RK45_ERROR_EXPONENT)
             )
-        elif end_snap.dimensionality == 2:
-            return min(
-                pos[0] - end_snap.xmin, end_snap.xmax - pos[0],
-                pos[1] - end_snap.ymin, end_snap.ymax - pos[1],
-            )
-        else:
-            return min(
-                pos[0] - end_snap.xmin, end_snap.xmax - pos[0],
-                pos[1] - end_snap.ymin, end_snap.ymax - pos[1],
-                pos[2] - end_snap.zmin, end_snap.zmax - pos[2],
-            )
+            factor = np.where(rejected[a], np.minimum(1., factor), factor)
+            factor_rejected = np.maximum(_RK45_MIN_FACTOR, _RK45_SAFETY*error_norm**_RK45_ERROR_EXPONENT)
+        h_abs[a] = np.where(accepted, h*factor, h*factor_rejected)
+        rejected[a] = ~accepted
 
-    out_of_bounds.terminal = True
-    out_of_bounds.direction = -1
+        acc = a[accepted]
+        t[acc] = t_new[accepted]
+        X[:, acc] = X_new[:, accepted]
+        f[:, acc] = f_new[:, accepted]
 
-    solution = solve_ivp(
-        velocity,
-        t_span=[t0, t1],
-        y0=list(start_pos),
-        rtol=exports['rtol'],
-        atol=exports['atol'],
-        max_step=exports['max_step'],
-        method='RK45',
-        first_step=exports['init_step'],
-        events=out_of_bounds
-    )
+        status[a[left]] = _LEFT_GRID
+        status[a[too_small & ~left]] = _STEP_TOO_SMALL
+        active = (status == _OK) & (t != t1)
 
-    # Tracer reached domain's boundaries
-    if solution.t_events[0].size > 0:
-        raise RuntimeError(f'Tracer at {start_pos[0]}, {start_pos[1]}, {start_pos[2]} went out of bound')
-
-    if not solution.success:
-        raise RuntimeError(f'Tracer integration failed @ {start_pos[0]}, {start_pos[1]}, {start_pos[2]}: {solution.message}')
-
-    end_pos = solution.y[:, -1]
-    return end_pos, save_state(end_pos, end_snap, exports['output_vars'], exports['eos_desc'])
+    return X, status
 
 
-def save_state(
-    pos: np.ndarray,
+def save_states(
+    X: np.ndarray,
     snap: SnapshotProxy,
     output_vars: List[str],
-    eos_desc: Dict[str, Any]
-) -> np.ndarray:
+    eos: Optional[EosProxy] = None
+) -> Tuple[np.ndarray, np.ndarray]:
+    N = X.shape[1]
     dtype = [(var, float) for var in output_vars]
-    state = np.zeros((), dtype=dtype)
-    batch_vars = []
+    states = np.zeros(N, dtype=dtype)
+    valid = np.ones(N, dtype=bool)
+    if N == 0:
+        return states, valid
 
-    eos = None
-    if 'ejected' in output_vars:
-        eos = EosProxy(eos_desc)
+    if 'ejected' in output_vars and eos is None:
+        raise ValueError("The EoS is required to output 'ejected'")
 
     # Treat special variables
+    batch_vars = []
     for var in output_vars:
         if var == 'time':
-            state[var] = snap.current_time
+            states[var] = snap.current_time
         elif var == 'x':
-            state[var] = pos[0]/1e5 # cm to km
+            states[var] = X[0]/1e5 # cm to km
         elif var == 'y':
-            state[var] = pos[1]/1e5 # cm to km
+            states[var] = X[1]/1e5 # cm to km
         elif var == 'z':
-            state[var] = pos[2]/1e5 # cm to km
+            states[var] = X[2]/1e5 # cm to km
         elif var == 'r':
-            state[var] = np.sqrt(pos[0]**2 + pos[1]**2 + pos[2]**2)/1e5 # cm to km
+            states[var] = np.sqrt(X[0]**2 + X[1]**2 + X[2]**2)/1e5 # cm to km
         elif var == 'ejected':
-            state[var] = 1 if is_unbound(pos, snap, eos) else 0
+            unbound, found = is_unbound(X, snap, eos)
+            states[var] = np.where(unbound, 1, 0)
+            valid &= found
         else:
             batch_vars.append(var)
 
     # Default unavailable variables (if neutrinos are not loaded) to 0
-    snap_vars = []
-    for var in batch_vars:
-        if var in snap:
-            snap_vars.append(var)
-        else:
-            state[var] = 0.0
+    snap_vars = [var for var in batch_vars if var in snap]
 
     # Remaining variables can be batched together
-    rem = np.atleast_1d(snap.get_quantity(snap_vars, *pos)) if snap_vars else []
-    for i,var in enumerate(snap_vars):
-        if var == 'temperature':
-            state[var] = rem[i]/1e9 # K to GK
-        else:
-            state[var] = rem[i]
+    if snap_vars:
+        q, _ = snap.get_quantities(snap_vars, X)
+        valid &= np.isfinite(q).all(axis=0)
+        for i, var in enumerate(snap_vars):
+            if var == 'temperature':
+                states[var] = q[i]/1e9 # K to GK
+            else:
+                states[var] = q[i]
 
-    return state
+    return states, valid
 
 
-def is_unbound(pos: np.ndarray, snap: SnapshotProxy, eos: EosProxy) -> bool:
+def is_unbound(X: np.ndarray, snap: SnapshotProxy, eos: EosProxy) -> Tuple[np.ndarray, np.ndarray]:
     var = [
         'density', 'electron fraction',
         'velocity-x', 'velocity-y', 'velocity-z',
         'energy', 'gravitational potential'
     ]
-    cell = snap.get_quantity(var, *pos)
+    cell, _ = snap.get_quantities(var, X)
+    found = np.isfinite(cell).all(axis=0)
+    unbound = np.zeros(X.shape[1], dtype=bool)
+    if not found.any():
+        return unbound, found
+
+    cell = cell[:, found]
+    pos = X[:, found]
     xrho = cell[var.index('density')]
-    xtemp = eos.minimum_temperature
+    xtemp = np.full_like(xrho, eos.minimum_temperature)
     xye = cell[var.index('electron fraction')]
 
     coldenergydensity = eos.nuc_eos_zone(xrho, xtemp, xye)['logenergy']
@@ -227,5 +344,6 @@ def is_unbound(pos: np.ndarray, snap: SnapshotProxy, eos: EosProxy) -> bool:
     dener = (xener - eos.energy_shift)*xrho
     dgrav = xgpot*xrho
     detot = dener + dgrav - coldenergy
-    return (detot > 0.0) & (vrad > 0.0)
+    unbound[found] = (detot > 0.0) & (vrad > 0.0)
+    return unbound, found
 

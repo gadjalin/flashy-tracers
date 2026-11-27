@@ -64,6 +64,26 @@ class SnapshotProxy(ABC):
     def get_field(self, fields: Union[List[str], Tuple[str], str]) -> np.ndarray:
         pass
 
+    def get_quantities(
+        self,
+        fields: Union[List[str], str],
+        X: np.ndarray,
+        hint: Optional[np.ndarray] = None
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        # Vectorised get_quantity for N points at X (3, M)
+        # NaN where a point fails, and a lookup hint to pass to
+        # the next call for the same points (or None)
+        N = X.shape[1]
+        X = np.asarray(X, dtype=float)
+        fields = [fields] if isinstance(fields, str) else list(fields)
+        q = np.full((len(fields), N), np.nan)
+        for j in range(N):
+            try:
+                q[:, j] = self.get_quantity(fields, *X[:, j])
+            except Exception:
+                pass
+        return q, None
+
     def __contains__(self, key: str) -> bool:
         return key in self._field_list
 

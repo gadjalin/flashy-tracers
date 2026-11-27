@@ -11,7 +11,6 @@ from scipy.interpolate import RegularGridInterpolator
 
 from .snapshot import Snapshot, SnapshotProxy, SNAP_FIELDS, SNAP_FIELDS_NU, SNAP_FIELD_MAP
 from ..memory import ShmMeta, make_shared
-from ..interp import interp1d, interp2d, interp3d
 
 
 FLASH_FIELD_MAP = {
@@ -27,6 +26,13 @@ FLASH_FIELD_MAP = {
 }
 _FLASH_FIELDS = ['dens', 'temp', 'ye', 'entr', 'velx', 'vely', 'velz', 'ener', 'gpot']
 _FLASH_NU_FIELDS = ['enue', 'enua', 'enux', 'fnue', 'fnua', 'fnux']
+
+_KEY_BITS = 18
+
+
+# Block hash (level, ix, iy, iz) packed into a single int64 key for vectorised lookups
+def _pack_block_keys(level, ix, iy, iz):
+    return (((np.asarray(level, dtype=np.int64) << _KEY_BITS | ix) << _KEY_BITS | iy) << _KEY_BITS) | iz
 
 
 class FLASHSnapshotProxy(SnapshotProxy):
@@ -52,7 +58,19 @@ class FLASHSnapshotProxy(SnapshotProxy):
     _vol: np.ndarray
     _bbox: np.ndarray
 
-    # Physical quantities data
+    # List copies
+    _dxb_l: List[float]
+    _dyb_l: List[float]
+    _dzb_l: List[float]
+    _bbox_l: List[float]
+    _dx_l: List[float]
+    _dy_l: List[float]
+    _dz_l: List[float]
+    _x_l: List[float]
+    _y_l: List[float]
+    _z_l: List[float]
+
+    # Physical quantities
     _unk: np.ndarray
 
     # Block structure
@@ -95,6 +113,8 @@ class FLASHSnapshotProxy(SnapshotProxy):
 
         self._shm_handles = []
         self._hash_map = desc['hash_map']
+        self._block_keys = desc['block_keys'] # sorted packed block keys
+        self._block_ids = desc['block_ids']   # block ID of each key
 
         self._dxb = desc['dxb']
         self._dyb = desc['dyb']
@@ -111,6 +131,22 @@ class FLASHSnapshotProxy(SnapshotProxy):
 
         self._unk = push_shared_memory(desc['fields'])
 
+        # Scalar access on lists is much faster than on numpy arrays
+        self._dxb_l  = [float(v) for v in self._dxb]
+        self._dyb_l  = [float(v) for v in self._dyb]
+        self._dzb_l  = [float(v) for v in self._dzb]
+        self._bbox_l = self._bbox.tolist()
+        self._dx_l   = self._dx.tolist()
+        self._dy_l   = self._dy.tolist()
+        self._dz_l   = self._dz.tolist()
+        self._x_l    = self._x.tolist()
+        self._y_l    = self._y.tolist()
+        self._z_l    = self._z.tolist()
+
+        # Block found by the previous lookup
+        # Faster lookup if successively interpolating from close locations (e.g. tracers)
+        self._last_block = -1
+
     def get_quantity(
         self,
         fields: Sequence[str],
@@ -119,11 +155,12 @@ class FLASHSnapshotProxy(SnapshotProxy):
         z: Optional[float] = None
     ) -> Union[float, np.ndarray]:
         if isinstance(fields, str):
-            fields = [fields]
-        elif isinstance(fields, (Sequence, np.ndarray)) and all(isinstance(field, str) for field in fields):
-            fields = list(fields)
-        else:
-            raise TypeError('Field must be a string or list of string')
+            fields = (fields,)
+        elif not isinstance(fields, (list, tuple)):
+            if isinstance(fields, (Sequence, np.ndarray)) and all(isinstance(field, str) for field in fields):
+                fields = list(fields)
+            else:
+                raise TypeError('Field must be a string or list of string')
 
         ifields = [SNAP_FIELD_MAP[field] for field in fields]
         return self._interp_block(ifields, x, y, z)
@@ -168,16 +205,26 @@ class FLASHSnapshotProxy(SnapshotProxy):
         if (self._dim >= 2 and y is None) or (self._dim == 3 and z is None):
             raise ValueError(f'Invalid coordinates for {self._dim}D block lookup: x = {x}, y = {y}, z = {z}')
 
-        for level in range(self._lrefine_max, 0, -1):
-            ix = int((x - self._xmin)//self._dxb[level-1])
-            iy = int((y - self._ymin)//self._dyb[level-1]) if self._dim >= 2 else 0
-            iz = int((z - self._zmin)//self._dzb[level-1]) if self._dim == 3 else 0
+        # Try block from last lookup
+        blockID = self._last_block
+        if blockID >= 0:
+            bb = self._bbox_l[blockID]
+            if bb[0][0] <= x < bb[0][1] \
+                    and (self._dim < 2 or bb[1][0] <= y < bb[1][1]) \
+                    and (self._dim < 3 or bb[2][0] <= z < bb[2][1]):
+                return blockID
 
-            key = (level, ix, iy, iz)
-            if key in self._hash_map:
-                return self._hash_map[key]
-        else:
-            raise RuntimeError(f'No block found at ({x:.5e}, {y if y is not None else np.nan:.5e}, {z if z is not None else np.nan:.5e})')
+        for level in range(self._lrefine_max, 0, -1):
+            ix = int((x - self._xmin)//self._dxb_l[level-1])
+            iy = int((y - self._ymin)//self._dyb_l[level-1]) if self._dim >= 2 else 0
+            iz = int((z - self._zmin)//self._dzb_l[level-1]) if self._dim == 3 else 0
+
+            blockID = self._hash_map.get((level, ix, iy, iz))
+            if blockID is not None:
+                self._last_block = blockID
+                return blockID
+
+        raise RuntimeError(f'No block found at ({x:.5e}, {y if y is not None else np.nan:.5e}, {z if z is not None else np.nan:.5e})')
 
     def _interp_block(
         self,
@@ -187,104 +234,158 @@ class FLASHSnapshotProxy(SnapshotProxy):
         z: Optional[float] = None
     ) -> Union[float, np.ndarray]:
         blockID = self.find_block(x, y, z)
-        xbmin = self._bbox[blockID,0,0]
-        dx = self._dx[blockID]
+        bb = self._bbox_l[blockID]
 
-        ix = self._ngx + int((x - (xbmin + dx*0.5)) // dx)
-        x0 = self._x[blockID,ix]
-        x1 = x0 + dx
+        dx = self._dx_l[blockID]
+        ix = self._ngx + int((x - (bb[0][0] + dx*0.5)) // dx)
+        x0 = self._x_l[blockID][ix]
+        tx = (x - x0)/((x0 + dx) - x0)
 
-        q = np.empty(len(fields))
         if self._dim == 1:
-            for i,field in enumerate(fields):
-                f = self._stencil_1d(field, blockID, ix, ix+1)
-                q[i] = interp1d(x, x0, x1, f)
+            q = [f0 + tx*(f1 - f0) for f0, f1 in self._unk[fields, blockID, 0, 0, ix:ix+2].tolist()]
         elif self._dim == 2:
-            if y is None:
-                raise ValueError('Y coordinate must be specified in 2D')
+            dy = self._dy_l[blockID]
+            iy = self._ngy + int((y - (bb[1][0] + dy*0.5)) // dy)
+            y0 = self._y_l[blockID][iy]
+            ty = (y - y0)/((y0 + dy) - y0)
 
-            ybmin = self._bbox[blockID,1,0]
-            dy = self._dy[blockID]
-
-            iy = self._ngy + int((y - (ybmin + dy*0.5)) // dy)
-            y0 = self._y[blockID,iy]
-            y1 = y0 + dy
-
-            for i,field in enumerate(fields):
-                f = self._stencil_2d(field, blockID, ix, ix+1, iy, iy+1)
-                q[i] = interp2d(x, y, x0, x1, y0, y1, f)
+            q = []
+            for (f00, f01), (f10, f11) in self._unk[fields, blockID, 0, iy:iy+2, ix:ix+2].tolist(): # [y][x]
+                fy0 = f00 + tx*(f01 - f00)
+                fy1 = f10 + tx*(f11 - f10)
+                q.append(fy0 + ty*(fy1 - fy0))
         elif self._dim == 3:
-            if y is None or z is None:
-                raise ValueError('Y and Z coordinates must be specified in 3D')
+            dy = self._dy_l[blockID]
+            dz = self._dz_l[blockID]
+            iy = self._ngy + int((y - (bb[1][0] + dy*0.5)) // dy)
+            iz = self._ngz + int((z - (bb[2][0] + dz*0.5)) // dz)
+            y0 = self._y_l[blockID][iy]
+            z0 = self._z_l[blockID][iz]
+            ty = (y - y0)/((y0 + dy) - y0)
+            tz = (z - z0)/((z0 + dz) - z0)
 
-            ybmin = self._bbox[blockID,1,0]
-            zbmin = self._bbox[blockID,2,0]
-            dy = self._dy[blockID]
-            dz = self._dz[blockID]
-
-            iy = self._ngy + int((y - (ybmin + dy*0.5)) // dy)
-            iz = self._ngz + int((z - (zbmin + dz*0.5)) // dz)
-            y0 = self._y[blockID, iy]
-            y1 = y0 + dy
-            z0 = self._z[blockID, iz]
-            z1 = z0 + dz
-
-            for i,field in enumerate(fields):
-                f = self._stencil_3d(field, blockID, ix, ix+1, iy, iy+1, iz, iz+1)
-                q[i] = interp3d(x, y, z, x0, x1, y0, y1, z0, z1, f)
+            q = []
+            for ((f000, f001), (f010, f011)), ((f100, f101), (f110, f111)) in \
+                    self._unk[fields, blockID, iz:iz+2, iy:iy+2, ix:ix+2].tolist(): # [z][y][x]
+                fy00 = f000 + tx*(f001 - f000)
+                fy10 = f010 + tx*(f011 - f010)
+                fy01 = f100 + tx*(f101 - f100)
+                fy11 = f110 + tx*(f111 - f110)
+                fz0 = fy00 + ty*(fy10 - fy00)
+                fz1 = fy01 + ty*(fy11 - fy01)
+                q.append(fz0 + tz*(fz1 - fz0))
 
         if len(q) == 1:
             return q[0]
         else:
-            return q
+            return np.array(q)
 
-    def _stencil_1d(
+    def find_blocks(
         self,
-        field: int,
-        blockID: int,
-        ix0: int, ix1: int
-    ) -> List[float]:
-        return [
-            self._unk[field, blockID, 0, 0, ix0],
-            self._unk[field, blockID, 0, 0, ix1]
-        ]
+        X: np.ndarray,
+        hint: Optional[np.ndarray] = None
+    ) -> np.ndarray:
+        # Vectorised find_block: X (3, N) -> block IDs (N,), -1 where no block
+        # hint (N,): block of each point at the previous lookup (-1 if none);
+        N = X.shape[1]
+        blocks = np.full(N, -1, dtype=np.int64)
+        if hint is not None:
+            # Check if points are in their hinted blocks
+            h = np.maximum(hint, 0)
+            inside = hint >= 0
+            for axis in range(self._dim):
+                inside &= (self._bbox[h, axis, 0] <= X[axis]) & (X[axis] < self._bbox[h, axis, 1])
+            blocks[inside] = hint[inside]
+            todo = np.nonzero(~inside)[0]
+        else:
+            todo = np.arange(N)
 
-    def _stencil_2d(
-        self,
-        field: int,
-        blockID: int,
-        ix0: int, ix1: int,
-        iy0: int, iy1: int
-    ) -> List[List[float]]:
-        return [[
-            self._unk[field, blockID, 0, iy0, ix0],
-            self._unk[field, blockID, 0, iy1, ix0]
-        ], [
-            self._unk[field, blockID, 0, iy0, ix1],
-            self._unk[field, blockID, 0, iy1, ix1]
-        ]]
+        lo = (self._xmin, self._ymin, self._zmin)
+        dxb = (self._dxb, self._dyb, self._dzb)
+        for level in range(self._lrefine_max, 0, -1):
+            if todo.size == 0:
+                break
 
-    def _stencil_3d(
+            valid = np.ones(todo.size, dtype=bool)
+            index = []
+            for axis in range(3):
+                if axis < self._dim:
+                    with np.errstate(invalid='ignore'):
+                        i = np.floor_divide(X[axis, todo] - lo[axis], dxb[axis][level-1])
+                    valid &= np.isfinite(i) & (i >= 0) & (i < (1 << _KEY_BITS))
+                    index.append(np.where(valid, i, 0).astype(np.int64))
+                else:
+                    index.append(np.zeros(todo.size, dtype=np.int64))
+
+            keys = _pack_block_keys(level, *index)
+            pos = np.minimum(np.searchsorted(self._block_keys, keys), len(self._block_keys) - 1)
+            hit = valid & (self._block_keys[pos] == keys)
+            blocks[todo[hit]] = self._block_ids[pos[hit]]
+            todo = todo[~hit]
+
+        return blocks
+
+    def get_quantities(
         self,
-        field: int,
-        blockID: int,
-        ix0: int, ix1: int,
-        iy0: int, iy1: int,
-        iz0: int, iz1: int
-    ) -> List[List[List[float]]]:
-        return [[[
-            self._unk[field, blockID, iz0, iy0, ix0],
-            self._unk[field, blockID, iz1, iy0, ix0]
-        ], [
-            self._unk[field, blockID, iz0, iy1, ix0],
-            self._unk[field, blockID, iz1, iy1, ix0]
-        ]], [[
-            self._unk[field, blockID, iz0, iy0, ix1],
-            self._unk[field, blockID, iz1, iy0, ix1]
-        ], [
-            self._unk[field, blockID, iz0, iy1, ix1],
-            self._unk[field, blockID, iz1, iy1, ix1]
-        ]]]
+        fields: Sequence[str],
+        X: np.ndarray,
+        hint: Optional[np.ndarray] = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        if isinstance(fields, str):
+            fields = (fields,)
+        ifields = [SNAP_FIELD_MAP[field] for field in fields]
+
+        X = np.asarray(X, dtype=float)
+        blocks = self.find_blocks(X, hint)
+        q = np.full((len(ifields), X.shape[1]), np.nan)
+        found = blocks >= 0
+        if found.any():
+            q[:, found] = self._interp_blocks(ifields, X[:, found], blocks[found])
+        return q, blocks
+
+    def _interp_blocks(
+        self,
+        fields: List[int],
+        X: np.ndarray,
+        blocks: np.ndarray
+    ) -> np.ndarray:
+        f = np.asarray(fields)[:, None]
+        b = blocks
+        ng = (self._ngx, self._ngy, self._ngz)
+        spacing = (self._dx, self._dy, self._dz)
+        centres = (self._x, self._y, self._z)
+        idx, t = [], []
+        for axis in range(self._dim):
+            d = spacing[axis][b]
+            i = ng[axis] + np.floor_divide(X[axis] - (self._bbox[b, axis, 0] + d*0.5), d).astype(np.int64)
+            c0 = centres[axis][b, i]
+            idx.append(i)
+            t.append((X[axis] - c0)/((c0 + d) - c0))
+
+        if self._dim == 1:
+            ix, = idx
+            tx, = t
+            f0, f1 = self._unk[f, b, 0, 0, ix], self._unk[f, b, 0, 0, ix+1]
+            return f0 + tx*(f1 - f0)
+        elif self._dim == 2:
+            ix, iy = idx
+            tx, ty = t
+            f00, f01 = self._unk[f, b, 0, iy, ix], self._unk[f, b, 0, iy, ix+1]
+            f10, f11 = self._unk[f, b, 0, iy+1, ix], self._unk[f, b, 0, iy+1, ix+1]
+            fy0 = f00 + tx*(f01 - f00)
+            fy1 = f10 + tx*(f11 - f10)
+            return fy0 + ty*(fy1 - fy0)
+        else:
+            ix, iy, iz = idx
+            tx, ty, tz = t
+            g = lambda dz, dy, dx: self._unk[f, b, iz+dz, iy+dy, ix+dx]
+            fy00 = g(0, 0, 0) + tx*(g(0, 0, 1) - g(0, 0, 0))
+            fy10 = g(0, 1, 0) + tx*(g(0, 1, 1) - g(0, 1, 0))
+            fy01 = g(1, 0, 0) + tx*(g(1, 0, 1) - g(1, 0, 0))
+            fy11 = g(1, 1, 0) + tx*(g(1, 1, 1) - g(1, 1, 0))
+            fz0 = fy00 + ty*(fy10 - fy00)
+            fz1 = fy01 + ty*(fy11 - fy01)
+            return fz0 + tz*(fz1 - fz0)
 
     def close(self) -> None:
         for handle in self._shm_handles:
@@ -778,6 +879,12 @@ class FLASHSnapshot(Snapshot):
 
         self._shm_fields = self._to_shared(self._unk)
 
+        # Sorted block keys for vectorised lookups
+        if self._hash[:, 1:].max() >= (1 << _KEY_BITS):
+            raise ValueError(f'Block index too large for the lookup keys ({_KEY_BITS} bits)')
+        block_keys = _pack_block_keys(*self._hash.T)
+        order = np.argsort(block_keys)
+
         self._desc = {
             'field_list'  : self._field_list,
             'current_time': self._current_time,
@@ -803,6 +910,8 @@ class FLASHSnapshot(Snapshot):
             'dyb'         : self._dyb,
             'dzb'         : self._dzb,
             'hash_map'    : self._hash_map,
+            'block_keys'  : block_keys[order],
+            'block_ids'   : order,
             'grid'        : self._shm_grid,
             'fields'      : self._shm_fields
         }

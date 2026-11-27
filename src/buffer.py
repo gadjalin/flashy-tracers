@@ -38,12 +38,11 @@ _UNITS = {
 
 
 class StateBuffer(object):
-    _states: List[List[np.ndarray]]
+    _states: List[List[bytes]]
     _vars: List[str]
     _dtype: List[Tuple[str, Type]]
     _len: int
     _output_dir: str
-    _itemsize: int
     _nbytes: int
 
     def __init__(self, length: int, state_vars: List[str], output_dir: str):
@@ -68,25 +67,26 @@ class StateBuffer(object):
                     pbar.update()
 
         self._dtype = [(var, float) for var in state_vars]
-        self._itemsize = np.dtype(self._dtype).itemsize
         self._states = [[] for _ in range(self._len)]
         self._nbytes = 0
 
     def append(self, index: int, new_state: np.ndarray) -> None:
-        self._states[index].append(new_state)
-        self._nbytes += self._itemsize
+        # Stores the new state as raw bytes
+        raw = np.asarray(new_state, dtype=self._dtype).tobytes()
+        self._states[index].append(raw)
+        self._nbytes += sys.getsizeof(raw) + 8 # bytes object + list slot
 
     def sizeof(self) -> int:
-        # Size of the stored states
+        # Memory used by the stored states
         return self._nbytes
 
     def flush(self) -> None:
         n_digits = int(np.log10(max(self._len - 1, 1))) + 1
         tracer_files = [os.path.join(self._output_dir, 'tracer' + f'{i}'.zfill(n_digits) + '.dat') for i in range(len(self._states))]
 
-        def append_tracer_file(file: str, states: List[np.ndarray]) -> None:
+        def append_tracer_file(file: str, states: List[bytes]) -> None:
             if len(states) > 0:
-                data = np.array(states, dtype=self._dtype)
+                data = np.frombuffer(b''.join(states), dtype=self._dtype)
                 with open(file, 'a') as f:
                     np.savetxt(f, data, fmt=' % .15e')
 

@@ -9,6 +9,8 @@ It is initially designed for backward integration of tracer particles in
 core-collapse supernova simulations. The placement of tracers is optimised to
 sample the ejected material uniformly in space, and the mass of each tracer is
 adjusted to the local density of material.
+The code now also supports forward integration with different placement
+methods, uniformly in space, mass, from a file, or a user-defined implementation.
 
 ## Usage
 
@@ -79,6 +81,7 @@ set in `config.py`.
 
 ## Performances
 
-The integration of 20,000 tracers over 1,500 FLASH snapshots takes about 4hrs on 32
+The integration of 10,000 tracers over 1,500 2D FLASH snapshots takes about 15mn on 32
 cores.
+Disk operations on HDDs is the main limitation at this point.
 

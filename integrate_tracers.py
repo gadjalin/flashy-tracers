@@ -35,6 +35,7 @@ TRACERS = None
 NUC_EOS = None
 
 N_WORKERS = 1
+BATCHES_PER_WORKER = 2
 
 
 def parse_snapshots() -> None:
@@ -224,7 +225,15 @@ def place_tracers() -> None:
         case _:
             raise RuntimeError(f'Invalid tracer placement method: {cfg.PLACEMENT_METHOD}')
 
-    plc.save_tracers(os.path.join(cfg.OUTPUT_DIR, 'tracers.dat'), TRACERS)
+    # Save all sampled tracers
+    plc.save_tracers(os.path.join(cfg.OUTPUT_DIR, 'initial_tracers.dat'), TRACERS)
+
+
+def make_batches(tracers: list) -> list:
+    # Split the active tracers into contiguous batches
+    n_batches = min(len(tracers), BATCHES_PER_WORKER*N_WORKERS)
+    bounds = np.linspace(0, len(tracers), n_batches + 1).round().astype(int)
+    return [tracers[start:end] for start, end in zip(bounds[:-1], bounds[1:])]
 
 
 def integrate() -> None:
@@ -257,7 +266,6 @@ def integrate() -> None:
         'atol': cfg.ATOL,
         'max_step': cfg.MAXSTEP,
         'init_step': 1e-6,
-        'timeout': cfg.TRACER_TIMEOUT,
     }
 
     with ProcessPoolExecutor(max_workers=N_WORKERS, mp_context=mp.get_context('spawn')) as exe:
@@ -265,19 +273,19 @@ def integrate() -> None:
         desc0 = snap0.get_proxy_descriptor()
 
         print('Computing initial tracer states')
-        initial_state_process_p = partial(itg.initial_state_process, desc=desc0, exports=worker_exports)
+        batch_initial_state_p = partial(itg.batch_initial_state, desc=desc0, exports=worker_exports)
         active_tracers = [(n, pos) for n,pos in enumerate(tracer_pos) if pos is not None]
         if len(active_tracers) == 0:
             raise RuntimeError('No tracers to integrate')
-        active_ids, active_pos = zip(*active_tracers)
-        for index, state in exe.map(initial_state_process_p, active_ids, active_pos, chunksize=20):
-            if state is None:
-                tracer_pos[index] = None
-                print(f'Tracer {index} failed')
-                log.error(f'Tracer {index} failed')
-                failed_tracers.append(index)
-                continue
-            state_buffer.append(index, state)
+        for results in exe.map(batch_initial_state_p, make_batches(active_tracers)):
+            for index, state in results:
+                if state is None:
+                    tracer_pos[index] = None
+                    print(f'Tracer {index} failed')
+                    log.error(f'Tracer {index} failed')
+                    failed_tracers.append(index)
+                    continue
+                state_buffer.append(index, state)
 
         # Integrate next states
         loader_done = False
@@ -288,24 +296,24 @@ def integrate() -> None:
             log.info(f"Integrating {desc0['current_time']:.4f} - {desc1['current_time']:.4f}")
 
             # Prepare worker process and retrieve active tracers
-            worker_process_p = partial(itg.worker_process, start_desc=desc0, end_desc=desc1, exports=worker_exports)
+            batch_worker_p = partial(itg.batch_worker, start_desc=desc0, end_desc=desc1, exports=worker_exports)
             active_tracers = [(n, pos) for n,pos in enumerate(tracer_pos) if pos is not None]
             if len(active_tracers) == 0:
                 print('No active tracers left, stopping integration')
                 log.info(f"No active tracers left at {desc0['current_time']:.4f}, stopping integration")
                 break
-            active_ids, active_pos = zip(*active_tracers)
-            # Start worker processes
+            # Integrate batches of tracers
             # Append tracer integration results and update positions
-            for index,end_pos,state in exe.map(worker_process_p, active_ids, active_pos, chunksize=20):
-                if state is None:
-                    tracer_pos[index] = None
-                    print(f'Tracer {index} failed')
-                    log.error(f'Tracer {index} failed')
-                    failed_tracers.append(index)
-                    continue
-                state_buffer.append(index, state)
-                tracer_pos[index] = end_pos
+            for results in exe.map(batch_worker_p, make_batches(active_tracers)):
+                for index, end_pos, state in results:
+                    if state is None:
+                        tracer_pos[index] = None
+                        print(f'Tracer {index} failed')
+                        log.error(f'Tracer {index} failed')
+                        failed_tracers.append(index)
+                        continue
+                    state_buffer.append(index, state)
+                    tracer_pos[index] = end_pos
 
             # Flush buffer if required
             if state_buffer.sizeof() > cfg.MAX_TRACER_BUF_SIZE:
@@ -354,6 +362,11 @@ def integrate() -> None:
     # Rid failed tracers files
     if len(failed_tracers) > 0:
         state_buffer.delete_failed_output(failed_tracers)
+
+    # Save successful tracers only
+    plc.save_tracers(os.path.join(cfg.OUTPUT_DIR, 'tracers.dat'), np.delete(TRACERS, failed_tracers))
+    print(f'Total / Successful / Failed tracers: {len(TRACERS)} / {len(TRACERS) - len(failed_tracers)} / {len(failed_tracers)}')
+    log.info(f'Total / Successful / Failed tracers: {len(TRACERS)} / {len(TRACERS) - len(failed_tracers)} / {len(failed_tracers)}')
 
     if cfg.CALCULATE_SEEDS:
         print('Calculating seeds')
